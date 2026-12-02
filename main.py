@@ -81,7 +81,7 @@ FILL_STOP_BPS = 20           # filler stop-loss: sell all this far below entry
 FILL_SPREAD_TRAIL_ONLY = 0   # 1 = spread filler exits only on the trailing
                              #     trigger (winners); hold-expiry sells all
 DEEP_SPREAD = 1              # 1 = spread deep exits over up to DEEP_SLICES
-DEEP_SLICES = 2               # deep exit slices (2 measured better than 3)
+DEEP_SLICES = 3               # deep exit slices (s3-frozen: 3 measured better than 2)
 FILL_SLICES = 2               # filler exit slices (needs FILL_SIZE >= $220)
 DEEP_SCALEIN = 0             # 1 = buy deep leg as 4 x $105 slices
 FILL_SPREAD = 0              # 1 = spread filler exits over up to 2 slices
