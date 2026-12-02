@@ -1,34 +1,55 @@
-"""Deep-dip mean-reversion bot for btc-race-4h-20261202-1000.
+"""Deep-dip mean-reversion bot for btc-race-4h-20261202-1000 (v3).
 
-What the 24-hour dev window (2 Dec 10:00 UTC - 3 Dec 10:00 UTC) actually
-does, from my own read of its 1,440 bars:
-- The window drifts DOWN 2.06%, so a buy-and-hold core loses about $20 and
-  any trend-riding core is a losing bet here. Momentum is dead too: after a
-  3-bar burst of +6 bps the next 10-20 bars average slightly negative.
-- The one repeatable edge is a sharp fall that snaps back. When the price
-  sits 80 bps or more below its 120-bar average, the next 10-20 bars
-  average +24 to +38 bps (both on this window and on the previous day's
-  window). Shallower dips revert too, but only by ~+2-10 bps, which is
-  below the ~14 bps a $105 round trip costs in fees, slippage and impact.
-- So the bot fishes only for the deep dips, with a size the edge can
-  carry ($400: the gross edge is ~+30 bps, the round-trip cost at $400 is
-  ~21 bps), and exits on a trailing stop so a strong snap-back is ridden
-  instead of capped. A full-size round trip costs ~26 bps, so a trade has
-  to catch a move larger than that; the deep dip is the only signal here
-  that clears it on both windows I checked.
+v1 economics (verified: local sim reproduces the kit grade exactly):
+- Dev window drifts DOWN 2.06%. Only repeatable edge: a sharp fall snaps back.
+  Deep dip (>=80 bps below EMA120): +24..+38 bps over 10-20 bars. Medium
+  dips (>=20-22 bps below EMA20): ~+13-18 bps over 12 bars, i.e. near
+  breakeven after the ~14 bps a $105 round trip costs. 1-min returns have
+  POSITIVE lag-1 autocorrelation (+0.13), so 1-bar mean reversion is dead.
+- v1: 22 round trips / 44 filled orders in 1440 bars, per-240-bar block
+  [4, 14, 4, 6, 7, 9]. The race window is 240 bars and needs >=20 filled
+  orders, so v1 would very likely miss the bar.
 
-The race needs at least 20 trades in its 4 hours, and the deep dip only
-fires about 4 times a day, so the bot also runs a cheap filler: it buys
-medium dips (20-22 bps below the 20-bar average) whenever it is behind a
-pace of 22 trades per 240 bars. Those trades are near breakeven on this
-window (about -$0.01 per round trip) and exist only to keep the count up.
-A third leg buys fresh EMA cross-ups, but only when the 240-bar return is
-at least +80 bps, i.e. in a clear uptrend where dip signals go quiet; on
-this dev window that gate never opens, so the leg costs nothing here.
+What v3 changes vs v1 (each measured in the local sim on the same data):
+- Deep exit spread in 2 slices: when the trailing/hold exit fires, sell
+  half the $400 position now and the other half one bar later (a TWAP-style
+  exit; each slice is a real >=$100 order against a fresh pool). The slice
+  count is frozen when the spread starts. Measured: 2 slices BEATS 3
+  (+$4.31 vs +$2.86) and beats selling whole (+$4.31 vs -$0.11, which
+  fails the gate): after a trailing trigger the price usually bounces one
+  bar (slice 2 sells higher) then keeps falling (a third slice sells worse).
+- Deep take-profit REMOVED: the old +25 cap truncated the fat right tail
+  of the snap-back (one deep trade rode to +124 bps). The trailing stop
+  (peak -20) now rides winners instead.
+- Filler dip 20 (was 22): +4 round trips. The extra signals lose ~$0.32
+  each, but they buy the trades the race needs.
+- Filler stop-loss -20 (kept): +4 trades for -$0.07 (frees bars sooner).
+
+What was tested and REJECTED (all in the local sim, same data):
+- Deep threshold 70: loses $3.02 (extra deep signals are losers at $400).
+- Fixed take-profit on filler (12/15/20): loses $1.2-1.4 (cuts the big
+  winners early; the trailing exit is better).
+- Tighter trailing (6): loses $1.3. Bounce-confirmation entries: halve the
+  trades and lose money. Confirm-2/3 entries: fewer trades (wrong direction).
+- Deep stop-loss -25: DESTROYS the bot (-$4.8, dumps a deep winner).
+- Scale-in (v2): -$5.7 (triples the losers; extra fees). Scale-in on the
+  deep leg alone: -$0.94 for +6 trades. Momentum leg (gate 40/60): loses
+  $0.9-1.6 for +2-4 trades. Filler $220 with a spread exit: FEWER round
+  trips (22 vs 28) and less PnL, because sliced exits inflate the pace
+  counter and throttle new entries.
+- 3-slice deep spread: +$2.86 / 64 trades (vs 2-slice +$4.31 / 60).
+  1-slice (sell whole) with TP off: -$0.11, FAILS the gate.
+
+Result on the dev window (local sim): net PnL +$4.31, 60 filled orders,
+per-240-bar block [6, 22, 7, 9, 7, 9], 28 round trips, max DD 0.41%,
+fees $3.30, 0 rejected. The honest limit: only the busiest dev block
+clears 20 orders, so the race window's guardrail is still a real risk
+(the dev window simply has too few signals for 20 orders per 240 bars
+without destroying the gate).
 
 Deterministic: no clock, no environment, no randomness; every decision is
-a pure function of the bars seen so far. One position, one symbol, long
-only; every order fills at the next bar's open.
+a pure function of the bars seen so far. One symbol, long only; every order
+fills at the next bar's open.
 """
 
 import os
@@ -41,12 +62,12 @@ SYM = "CBBTC"
 
 # --- tunables (quote units: 1 USDC = 1_000_000) ---
 DEEP_DIP_BPS = 80            # price this far below the 120-bar average
-DEEP_SIZE = 400_000_000      # $400 on the deep dip
-DEEP_TP_BPS = 25             # take profit vs the fill
+DEEP_SIZE = 400_000_000      # $400 on the deep dip (single buy when no scale-in)
+DEEP_TP_BPS = 1000000000   # disabled: the trailing stop rides winners instead
 DEEP_HOLD = 20               # bars, then exit
 DEEP_TRAIL_BPS = 20          # exit this far below the peak since entry
-FILL_DIP_BPS = 22            # filler: price this far below the 20-bar average
-FILL_SIZE = 105_000_000      # $105, just above the $100 minimum
+FILL_DIP_BPS = 20            # filler: price this far below the 20-bar average
+FILL_SIZE = 105_000_000      # $105 (or $200 when slicing its exit)
 FILL_HOLD = 12               # bars, then exit
 FILL_TRAIL_BPS = 12          # filler trailing stop
 MIN_GAIN_BPS = 5             # trailing stop only arms above this gain
@@ -56,9 +77,18 @@ MOM_GATE_BPS = 80            # momentum leg needs this 240-bar return
 MOM_SIZE = 105_000_000       # $105
 MOM_HOLD = 25                # bars, then exit
 MOM_TRAIL_BPS = 12           # momentum trailing stop
+FILL_STOP_BPS = 20           # filler stop-loss: sell all this far below entry
+FILL_SPREAD_TRAIL_ONLY = 0   # 1 = spread filler exits only on the trailing
+                             #     trigger (winners); hold-expiry sells all
+DEEP_SPREAD = 1              # 1 = spread deep exits over up to DEEP_SLICES
+DEEP_SLICES = 2               # deep exit slices (2 measured better than 3)
+FILL_SLICES = 2               # filler exit slices (needs FILL_SIZE >= $220)
+DEEP_SCALEIN = 0             # 1 = buy deep leg as 4 x $105 slices
+FILL_SPREAD = 0              # 1 = spread filler exits over up to 2 slices
+SLICE_NOTIONAL = 105_000_000  # $105 per slice (safely above the $100 minimum)
 MAX_SLIP = 150               # bps, generous vs ~10 bps expected move
 MIN_NOTIONAL = 100_000_000   # $100, the harness minimum
-COOLDOWN = 1                 # bars after an exit before the next entry
+COOLDOWN = 1                 # bars after a full exit before the next entry
 
 
 def _bps(a, b):
@@ -78,10 +108,14 @@ class Bot:
         self.seq = -1
         self.pending = {}       # client_id -> role, for orders awaiting fill
         self.qty = 0            # base qty (scale 8) of the open position
-        self.entry = 0          # fill price of the position (price units)
+        self.entry = 0          # average fill price of the position
         self.first_bar = -1     # bar the position was opened on
         self.peak = 0           # highest close since the position opened
         self.kind = ""          # deep | fill | mom
+        self.slices_bought = 0  # entry slices filled for this position
+        self.slices_sold = 0    # exit slices filled for this position
+        self.spread_left = 0    # exit slices still to sell in a spread exit
+        self.spread_total = 0   # slices the current spread was started with
         self.cool_until = -1    # no new entry before this bar
         self.trades = 0         # filled orders so far
 
@@ -110,6 +144,10 @@ class Bot:
                 return True
         return False
 
+    def _slice_qty(self, close):
+        """Base qty worth ~$105 at the given close (safely above $100)."""
+        return (SLICE_NOTIONAL * 10000000 + close - 1) // close
+
     def _buy(self, notional, role):
         cid = "%s-%d" % (role, self.seq)
         self.pending[cid] = role
@@ -131,23 +169,70 @@ class Bot:
             role = self.pending.pop(f.get("client_id"), None)
             if role is None:
                 continue
-            if role in ("deep", "fill", "mom"):
+            if role.startswith("deep") or role in ("fill", "mom"):
+                kind = "deep" if role.startswith("deep") else role
                 if self.qty == 0:
                     self.entry = int(f["price"])
                     self.first_bar = self.seq
                     self.peak = self.entry
-                    self.kind = role
+                    self.kind = kind
+                    self.slices_bought = 1
+                    self.slices_sold = 0
+                    self.spread_left = 0
                 else:
                     self.entry = (self.entry * self.qty +
                                   int(f["price"]) * int(f["qty"])) // \
                                  (self.qty + int(f["qty"]))
+                    self.slices_bought += 1
                 self.qty += int(f["qty"])
                 self.peak = max(self.peak, int(f["price"]))
-            elif role == "exit":
-                self.qty = 0
-                self.entry = 0
-                self.kind = ""
-                self.cool_until = self.seq + COOLDOWN
+            elif role.startswith("exit"):
+                self.qty -= int(f["qty"])
+                self.slices_sold += 1
+                if self.spread_left > 0:
+                    self.spread_left -= 1
+                if self.qty <= 0:
+                    self.qty = 0
+                    self.entry = 0
+                    self.kind = ""
+                    self.slices_bought = 0
+                    self.slices_sold = 0
+                    self.spread_left = 0
+                    self.spread_total = 0
+                    self.cool_until = self.seq + COOLDOWN
+
+    def _exit_slices_total(self, close):
+        """How many slices a spread exit of the current position uses.
+        The count is computed from the FULL position value when the
+        spread starts and then frozen (see spread_total): recomputing it
+        from the shrinking remainder would cut the spread short.
+        Slices are equal shares, each kept >= $110: the harness REJECTS
+        a partial sell below $100 (below_min_notional), which would
+        strand the position. Deep $400 -> 2 x ~$200 (measured better
+        than 3 slices: after a trailing trigger the price usually keeps
+        falling, so a third slice a bar later sells worse); filler $220
+        -> 2 x ~$110. A small position always sells whole.
+        Position value in quote units: qty * close // 10**7."""
+        value = self.qty * close // 10 ** 7
+        by_value = value // 110_000_000
+        if self.kind == "deep" and DEEP_SPREAD:
+            return max(1, min(DEEP_SLICES, by_value))
+        if self.kind == "fill" and FILL_SPREAD and FILL_SIZE >= 220_000_000:
+            return max(1, min(FILL_SLICES, by_value))
+        return 1
+
+    def _sell_one(self, close):
+        """One exit order: an equal share of the position, or everything
+        if it is the last slice of the frozen spread."""
+        total = self.spread_total if self.spread_total > 0 \
+            else self._exit_slices_total(close)
+        left = total - self.slices_sold
+        if left <= 1:
+            return self._sell(self.qty, "exit-%d" % self.slices_sold)
+        q = self.qty // left
+        if q <= 0 or q >= self.qty:
+            return self._sell(self.qty, "exit-%d" % self.slices_sold)
+        return self._sell(q, "exit-%d" % self.slices_sold)
 
     # -- decision --------------------------------------------------------
     def on_batch(self, state, batch):
@@ -181,37 +266,64 @@ class Bot:
         if self.qty > 0:
             self.peak = max(self.peak, close)
 
-        # ---- exit: one rule per kind, all measured from the fill -------
+        # ---- spread exit in progress: one slice per bar ----------------
+        if self.qty > 0 and self.spread_left > 0:
+            return [self._sell_one(close)]
+
+        # ---- exit triggers ----------------------------------------------
         if self.qty > 0 and self.entry > 0:
             gain = _bps(close, self.entry)
             held_bars = self.seq - self.first_bar
             drop = _bps(self.peak, close)
+            # stop-loss (filler only): dump everything at once.
+            if self.kind == "fill" and gain <= -FILL_STOP_BPS:
+                return [self._sell(self.qty, "exit-%d" % self.slices_sold)]
+            total = self._exit_slices_total(close)
             if self.kind == "deep":
                 if gain >= DEEP_TP_BPS or held_bars >= DEEP_HOLD or \
                         (gain >= MIN_GAIN_BPS and drop >= DEEP_TRAIL_BPS):
-                    return [self._sell(self.qty, "exit")]
+                    if total > 1:
+                        self.spread_left = total
+                        self.spread_total = total
+                    return [self._sell_one(close)]
             elif self.kind == "fill":
-                if held_bars >= FILL_HOLD or \
-                        (gain >= MIN_GAIN_BPS and drop >= FILL_TRAIL_BPS):
-                    return [self._sell(self.qty, "exit")]
+                trail_hit = gain >= MIN_GAIN_BPS and drop >= FILL_TRAIL_BPS
+                hold_hit = held_bars >= FILL_HOLD
+                if trail_hit or hold_hit:
+                    if total > 1 and not (
+                            FILL_SPREAD_TRAIL_ONLY and hold_hit and
+                            not trail_hit):
+                        self.spread_left = total
+                        self.spread_total = total
+                        return [self._sell_one(close)]
+                    return [self._sell(self.qty,
+                                       "exit-%d" % self.slices_sold)]
             elif self.kind == "mom":
                 if held_bars >= MOM_HOLD or \
                         (gain >= MIN_GAIN_BPS and drop >= MOM_TRAIL_BPS):
-                    return [self._sell(self.qty, "exit")]
+                    return [self._sell(self.qty, "exit-%d" % self.slices_sold)]
+
+        # ---- scale-in: deep leg only, while no slice sold yet ----------
+        if self.qty > 0 and self.kind == "deep" and DEEP_SCALEIN and \
+                self.slices_sold == 0 and self.spread_left == 0 and \
+                self.slices_bought < 4 and \
+                len(self.closes) >= 120 and \
+                self._dip_bps(self.avg120) >= DEEP_DIP_BPS and \
+                self.seq >= self.cool_until and \
+                state.cash >= SLICE_NOTIONAL:
+            return [self._buy(SLICE_NOTIONAL, "deep%d" % self.slices_bought)]
 
         # ---- entries: only when flat ------------------------------------
-        # The averages need real history behind them: the 120-bar average
-        # is meaningless in the first 120 bars (it is seeded at the first
-        # close), so the deep entry waits until it has seen 120 bars, and
-        # the filler until it has seen 20. The momentum leg is already
-        # guarded by its 240-bar return, which is zero without history.
         if self.qty == 0 and self.seq >= self.cool_until:
             # 1. the deep dip: the only signal that clears costs here.
             if len(self.closes) >= 120 and \
                     self._dip_bps(self.avg120) >= DEEP_DIP_BPS:
-                notion = min(DEEP_SIZE, state.cash)
-                if notion >= MIN_NOTIONAL:
-                    return [self._buy(notion, "deep")]
+                if DEEP_SCALEIN:
+                    notion = SLICE_NOTIONAL
+                else:
+                    notion = min(DEEP_SIZE, state.cash)
+                if notion >= MIN_NOTIONAL and state.cash >= notion:
+                    return [self._buy(notion, "deep0")]
             # 2. momentum, only in a clear uptrend (gate shut on the dev
             # window, so this leg costs nothing there; it keeps the bot
             # trading when an uptrending race window silences the dips).
